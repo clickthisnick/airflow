@@ -21,7 +21,7 @@ import logging
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, TypedDict, cast
 
-from sqlalchemy import Boolean, ForeignKey, Integer, String, Text, func, select
+from sqlalchemy import Boolean, ForeignKey, Integer, String, Text, and_, func, or_, select
 from sqlalchemy.orm import Mapped, mapped_column
 
 from airflow._shared.observability.metrics.stats import normalize_name_for_stats
@@ -188,6 +188,7 @@ class Pool(Base):
         lock_rows: bool = False,
         pool_names: Sequence[str] | None = None,
         include_scheduled: bool = True,
+        include_all_deferred: bool = True,
         session: Session = NEW_SESSION,
     ) -> dict[str, PoolStats]:
         """
@@ -202,6 +203,10 @@ class Pool(Base):
         :param include_scheduled: Whether to count the SCHEDULED task instances. They take no slot, so a
             caller that only needs the open slots can skip reading the SCHEDULED backlog; ``scheduled``
             is then 0.
+        :param include_all_deferred: Whether to count the DEFERRED task instances of every pool. When
+            ``False``, DEFERRED task instances are only counted for the pools with ``include_deferred``
+            set, the only pools whose open slots depend on them; ``deferred`` is then 0 for the other
+            pools.
         :param session: SQLAlchemy ORM Session
         """
         from airflow.models.taskinstance import TaskInstance  # Avoid circular import
@@ -229,12 +234,28 @@ class Pool(Base):
         allowed_execution_states = EXECUTION_STATES | {TaskInstanceState.DEFERRED}
         if include_scheduled:
             allowed_execution_states |= {TaskInstanceState.SCHEDULED}
+        counted_states = allowed_execution_states - {TaskInstanceState.DEFERRED}
+        deferred_pools = [pool_name for pool_name, included in pool_includes_deferred.items() if included]
+        if include_all_deferred or len(deferred_pools) == len(pool_includes_deferred):
+            # Every deferred task instance is wanted, so a plain state filter is enough.
+            state_filter = TaskInstance.state.in_(allowed_execution_states)
+        elif deferred_pools:
+            # A deferred task instance only takes a slot in a pool that includes deferred tasks.
+            state_filter = or_(
+                TaskInstance.state.in_(counted_states),
+                and_(
+                    TaskInstance.state == TaskInstanceState.DEFERRED,
+                    TaskInstance.pool.in_(deferred_pools),
+                ),
+            )
+        else:
+            state_filter = TaskInstance.state.in_(counted_states)
         # MySQL plans the pool-first join more efficiently for unfiltered statistics. On other
         # databases it adds work to the scheduler critical section without reducing query count.
         if pool_names is None and get_dialect_name(session) != "mysql":
             state_count_query = (
                 select(TaskInstance.pool, TaskInstance.state, func.sum(TaskInstance.pool_slots))
-                .filter(TaskInstance.state.in_(allowed_execution_states))
+                .filter(state_filter)
                 .group_by(TaskInstance.pool, TaskInstance.state)
             )
         else:
@@ -242,7 +263,7 @@ class Pool(Base):
                 "Select[str, str | None, int]",
                 select(Pool.pool, TaskInstance.state, func.sum(TaskInstance.pool_slots))
                 .join(TaskInstance, TaskInstance.pool == Pool.pool)
-                .filter(TaskInstance.state.in_(allowed_execution_states))
+                .filter(state_filter)
                 .group_by(Pool.pool, TaskInstance.state),
             )
             if pool_names is not None:
