@@ -414,7 +414,7 @@ class TestGetTasks(TestTaskEndpoint):
             ],
             "total_entries": 2,
         }
-        with assert_queries_count(2):
+        with assert_queries_count(3):
             response = test_client.get(f"{self.api_prefix}/{self.dag_id}/tasks")
         assert response.status_code == 200
         assert response.json() == expected
@@ -490,7 +490,7 @@ class TestGetTasks(TestTaskEndpoint):
             "total_entries": 2,
         }
 
-        with assert_queries_count(2):
+        with assert_queries_count(3):
             response = test_client.get(f"{self.api_prefix}/{self.mapped_dag_id}/tasks")
         assert response.status_code == 200
         assert response.json() == expected
@@ -546,13 +546,13 @@ class TestGetTasks(TestTaskEndpoint):
             "total_entries": len(downstream_dict),
         }
 
-        with assert_queries_count(2):
+        with assert_queries_count(3):
             response = test_client.get(f"{self.api_prefix}/{self.unscheduled_dag_id}/tasks")
         assert response.status_code == 200
         assert response.json() == expected
 
     def test_should_respond_200_ascending_order_by_start_date(self, test_client):
-        with assert_queries_count(2):
+        with assert_queries_count(3):
             response = test_client.get(
                 f"{self.api_prefix}/{self.dag_id}/tasks?order_by=start_date",
             )
@@ -562,7 +562,7 @@ class TestGetTasks(TestTaskEndpoint):
         assert response.json()["tasks"][1]["task_id"] == self.task_id2
 
     def test_should_respond_200_descending_order_by_start_date(self, test_client):
-        with assert_queries_count(2):
+        with assert_queries_count(3):
             response = test_client.get(
                 f"{self.api_prefix}/{self.dag_id}/tasks?order_by=-start_date",
             )

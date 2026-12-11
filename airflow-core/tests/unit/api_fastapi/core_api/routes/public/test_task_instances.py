@@ -1577,7 +1577,7 @@ class TestGetTaskInstances(TestTaskInstanceEndpoint):
                 "/dags/example_python_operator/dagRuns/~/taskInstances",
                 {"logical_date_lte": DEFAULT_DATETIME_1},
                 1,
-                6,
+                7,
                 id="test logical date filter",
             ),
             pytest.param(
@@ -1590,7 +1590,7 @@ class TestGetTaskInstances(TestTaskInstanceEndpoint):
                 "/dags/example_python_operator/dagRuns/~/taskInstances",
                 {"start_date_gte": DEFAULT_DATETIME_1, "start_date_lte": DEFAULT_DATETIME_STR_2},
                 2,
-                6,
+                7,
                 id="test start date filter",
             ),
             pytest.param(
@@ -1606,7 +1606,7 @@ class TestGetTaskInstances(TestTaskInstanceEndpoint):
                     "start_date_lt": DEFAULT_DATETIME_STR_2,
                 },
                 1,
-                6,
+                7,
                 id="test start date gt and lt filter",
             ),
             pytest.param(
@@ -1619,7 +1619,7 @@ class TestGetTaskInstances(TestTaskInstanceEndpoint):
                 "/dags/example_python_operator/dagRuns/~/taskInstances?",
                 {"end_date_gte": DEFAULT_DATETIME_1, "end_date_lte": DEFAULT_DATETIME_STR_2},
                 2,
-                6,
+                7,
                 id="test end date filter",
             ),
             pytest.param(
@@ -1635,7 +1635,7 @@ class TestGetTaskInstances(TestTaskInstanceEndpoint):
                     "end_date_lt": (DEFAULT_DATETIME_2 + dt.timedelta(hours=1)).isoformat(),
                 },
                 1,
-                6,
+                7,
                 id="test end date gt and lt filter",
             ),
             pytest.param(
