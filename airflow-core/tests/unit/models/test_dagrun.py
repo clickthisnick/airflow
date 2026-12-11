@@ -1340,12 +1340,14 @@ class TestDagRun:
         task = dagrun.get_task_instances()[0]
         assert task.queue == "queue1"
 
-    def test_task_instance_mutation_hook_has_run_id(self, dag_maker, session):
+    def test_task_instance_mutation_hook_has_run_id(self, dag_maker, session, monkeypatch):
         """Test that task_instance_mutation_hook receives a TI with run_id set (not None).
 
         Regression test for https://github.com/apache/airflow/issues/61945
         """
         observed_run_ids = []
+        # Only a non-noop hook is called while task instances are created.
+        monkeypatch.setattr(settings.task_instance_mutation_hook, "is_noop", False)
 
         def mutate_task_instance(task_instance, dag_run=None):
             observed_run_ids.append(task_instance.run_id)

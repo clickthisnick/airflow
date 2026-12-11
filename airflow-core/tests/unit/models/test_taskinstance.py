@@ -119,6 +119,7 @@ from airflow.serialization.definitions.baseoperator import SerializedBaseOperato
 from airflow.serialization.definitions.dag import SerializedDAG
 from airflow.serialization.encoders import encode_deadline_reference, ensure_serialized_asset
 from airflow.serialization.serialized_objects import OperatorSerialization, create_scheduler_operator
+from airflow.task.priority_strategy import PriorityWeightStrategy
 from airflow.ti_deps.dep_context import DepContext
 from airflow.ti_deps.dependencies_deps import REQUEUEABLE_DEPS, RUNNING_DEPS
 from airflow.ti_deps.dependencies_states import RUNNABLE_STATES
@@ -139,6 +140,7 @@ from tests_common.test_utils.attempt_ownership import (
     ownership_session as ownership_session,
 )
 from tests_common.test_utils.config import conf_vars
+from tests_common.test_utils.dag import create_scheduler_dag
 from tests_common.test_utils.db import clear_db_runs
 from tests_common.test_utils.mapping import expand_mapped_task_instances
 from tests_common.test_utils.mock_operators import MockOperator
@@ -3893,6 +3895,49 @@ def test_refresh_from_task_with_non_serialized_operator(weight_rule, expected_we
     ti = TI(root, run_id=None, dag_version_id=mock.MagicMock())
 
     assert ti.priority_weight == expected_weight
+
+
+@pytest.mark.parametrize(
+    ("weight_rule", "expected_weight"),
+    [
+        pytest.param("downstream", 10 + 5, id="downstream"),
+        pytest.param("upstream", 10, id="upstream"),
+        pytest.param("absolute", 10, id="absolute"),
+    ],
+)
+def test_insert_mapping_priority_weight_matches_task_instance(weight_rule, expected_weight):
+    """The weight ``insert_mapping`` stores is the one a ``TaskInstance`` of the same task gets."""
+    with DAG(dag_id="test_dag", schedule=None) as dag:
+        root = EmptyOperator(task_id="root", priority_weight=10, weight_rule=weight_rule)
+        child = EmptyOperator(task_id="child", priority_weight=5)
+        root >> child
+    ser_root = create_scheduler_dag(dag).task_dict["root"]
+
+    mapping = TI.insert_mapping(
+        "run", ser_root, dag_version_id=None, dag_run=mock.Mock(context_carrier={}), region_index=-1
+    )
+    ti = TI(ser_root, run_id="run", dag_version_id=mock.MagicMock())
+
+    assert mapping["priority_weight"] == ti.priority_weight == expected_weight
+
+
+def test_custom_priority_weight_strategy_still_gets_a_task_instance():
+    class RunIdWeight(PriorityWeightStrategy):
+        def get_weight(self, ti):
+            return len(ti.run_id)
+
+    with DAG(dag_id="test_dag", schedule=None) as dag:
+        EmptyOperator(task_id="task")
+    ser_task = create_scheduler_dag(dag).task_dict["task"]
+    ser_task._weight_rule = RunIdWeight()
+
+    mapping = TI.insert_mapping(
+        "four", ser_task, dag_version_id=None, dag_run=mock.Mock(context_carrier={}), region_index=-1
+    )
+    ti = TI(ser_task, run_id="seven77", dag_version_id=mock.MagicMock())
+
+    assert mapping["priority_weight"] == len("four")
+    assert ti.priority_weight == len("seven77")
 
 
 def test_defer_task_returns_false_when_no_start_from_trigger(create_task_instance):

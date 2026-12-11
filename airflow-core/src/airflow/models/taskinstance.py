@@ -128,7 +128,10 @@ from airflow.models.taskreschedule import TaskReschedule
 from airflow.models.xcom import XCOM_RETURN_KEY, LazyXComPrimitivesSelectSequence, LazyXComSelectSequence
 from airflow.serialization.enums import stringify_encoding_keys
 from airflow.settings import task_instance_mutation_hook
-from airflow.task.priority_strategy import validate_and_load_priority_weight_strategy
+from airflow.task.priority_strategy import (
+    get_builtin_priority_weight,
+    validate_and_load_priority_weight_strategy,
+)
 from airflow.ti_deps.dep_context import DepContext
 from airflow.ti_deps.dependencies_deps import REQUEUEABLE_DEPS, RUNNING_DEPS
 from airflow.ti_deps.deps.ready_to_reschedule import ReadyToRescheduleDep
@@ -1491,15 +1494,17 @@ class TaskInstance(Base, LoggingMixin, BaseWorkload):
         weight_rule = task.weight_rule
         if not hasattr(weight_rule, "get_weight"):
             weight_rule = validate_and_load_priority_weight_strategy(weight_rule)
-        priority_weight = weight_rule.get_weight(
-            TaskInstance(
-                task=task,
-                run_id=run_id,
-                region_index=region_index,
-                region_id=region_id,
-                dag_version_id=dag_version_id,
+        priority_weight = get_builtin_priority_weight(task, weight_rule)
+        if priority_weight is None:
+            priority_weight = weight_rule.get_weight(
+                TaskInstance(
+                    task=task,
+                    run_id=run_id,
+                    region_index=region_index,
+                    region_id=region_id,
+                    dag_version_id=dag_version_id,
+                )
             )
-        )
         context_carrier = new_task_run_carrier(dag_run.context_carrier)
 
         return {
@@ -1707,7 +1712,10 @@ class TaskInstance(Base, LoggingMixin, BaseWorkload):
         weight_rule = self.task.weight_rule
         if not hasattr(weight_rule, "get_weight"):
             weight_rule = validate_and_load_priority_weight_strategy(weight_rule)
-        self.priority_weight = weight_rule.get_weight(self)
+        priority_weight = get_builtin_priority_weight(task, weight_rule)
+        self.priority_weight = (
+            priority_weight if priority_weight is not None else weight_rule.get_weight(self)
+        )
         self.run_as_user = task.run_as_user
         # Do not set max_tries to task.retries here because max_tries is a cumulative
         # value that needs to be stored in the db.

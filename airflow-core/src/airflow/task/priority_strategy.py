@@ -19,15 +19,17 @@
 
 from __future__ import annotations
 
+import weakref
 from abc import ABC, abstractmethod
 from contextlib import suppress
 from functools import cache
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from airflow.task.weight_rule import WeightRule
 
 if TYPE_CHECKING:
     from airflow.models.taskinstance import TaskInstance
+    from airflow.serialization.definitions.mappedoperator import Operator
 
 
 class PriorityWeightStrategy(ABC):
@@ -91,6 +93,45 @@ class _UpstreamPriorityWeightStrategy(PriorityWeightStrategy):
         return ti.task.priority_weight + sum(
             dag.task_dict[task_id].priority_weight for task_id in ti.task.get_flat_relative_ids(upstream=True)
         )
+
+
+# Weights of the built-in strategies, per deserialized Dag object. A Dag version deserializes to its own
+# SerializedDAG, so versions never share entries, and an entry goes away with its Dag object.
+_BUILTIN_WEIGHT_CACHE: weakref.WeakKeyDictionary[Any, dict[tuple[bool, str], int]] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def get_builtin_priority_weight(task: Operator, strategy: PriorityWeightStrategy) -> int | None:
+    """
+    Return the weight of ``task`` under a built-in strategy, or None if it has to be asked of the strategy.
+
+    The downstream and upstream strategies walk every relative of the task, which is O(n) per task and
+    O(n^2) for the task instances of one Dag run, and the result only depends on the (immutable) serialized
+    Dag. Custom strategies, which may look at the task instance, are never cached here.
+
+    :meta private:
+    """
+    from airflow.serialization.definitions.dag import SerializedDAG
+
+    strategy_type = type(strategy)
+    if strategy_type is _AbsolutePriorityWeightStrategy:
+        return task.priority_weight
+    if strategy_type not in (_DownstreamPriorityWeightStrategy, _UpstreamPriorityWeightStrategy):
+        return None
+    dag = task.get_dag()
+    if dag is None:
+        return task.priority_weight
+    if not isinstance(dag, SerializedDAG):
+        return None  # An authoring Dag can still gain tasks.
+    upstream = strategy_type is _UpstreamPriorityWeightStrategy
+    weights = _BUILTIN_WEIGHT_CACHE.setdefault(dag, {})
+    if (weight := weights.get((upstream, task.task_id))) is None:
+        weight = weights[(upstream, task.task_id)] = task.priority_weight + sum(
+            dag.task_dict[task_id].priority_weight
+            for task_id in task.get_flat_relative_ids(upstream=upstream)
+        )
+    return weight
 
 
 @cache
