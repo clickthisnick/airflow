@@ -4097,6 +4097,21 @@ class TestTriggerDagRun:
 
         _check_last_log(session, dag_id=DAG1_ID, event="trigger_dag_run", logical_date=None)
 
+    @pytest.mark.usefixtures("configure_git_connection_for_dag_bundle")
+    def test_repeated_triggers_reuse_cached_serialized_dag(self, test_client):
+        """Repeated triggers of one Dag read and deserialize its serialized_dag row only once."""
+        dag_bag = test_client.app.state.dag_bag
+        dag_bag.clear_cache()
+        with mock.patch.object(DBDagBag, "_read_dag", autospec=True, side_effect=DBDagBag._read_dag) as read:
+            for i in range(3):
+                response = test_client.post(
+                    f"/dags/{DAG1_ID}/dagRuns",
+                    json={"dag_run_id": f"cached_{i}", "logical_date": f"2030-01-0{i + 1}T00:00:00Z"},
+                )
+                assert response.status_code == 200, response.text
+
+        assert read.call_count == 1
+
     def test_should_respond_401(self, unauthenticated_test_client):
         response = unauthenticated_test_client.post(
             f"/dags/{DAG1_ID}/dagRuns",

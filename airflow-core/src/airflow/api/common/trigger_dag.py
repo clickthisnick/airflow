@@ -156,6 +156,7 @@ def trigger_dag(
     replace_microseconds: bool = True,
     note: str | None = None,
     partition_key: str | None = None,
+    dag_bag: DBDagBag | None = None,
     session: Session = NEW_SESSION,
 ) -> DagRun | None:
     """
@@ -170,6 +171,8 @@ def trigger_dag(
     :param conf: configuration
     :param logical_date: date of execution
     :param replace_microseconds: whether microseconds should be zeroed
+    :param dag_bag: Dag bag to load the Dag from. Pass a long-lived (cached) bag to reuse deserialized
+        Dags across calls; a new uncached ``DBDagBag`` is created when omitted.
     :param session: Unused. Only added in compatibility with database isolation mode
     :return: first dag run triggered - even if more than one Dag Runs were triggered or None
     """
@@ -180,10 +183,9 @@ def trigger_dag(
     if dag_model.allowed_run_types is not None and run_type not in dag_model.allowed_run_types:
         raise ValueError(f"Dag with dag_id: '{dag_id}' does not allow {run_type} runs")
 
-    dagbag = DBDagBag()
     dr = _trigger_dag(
         dag_id=dag_id,
-        dag_bag=dagbag,
+        dag_bag=dag_bag if dag_bag is not None else DBDagBag(),
         run_id=run_id,
         run_type=run_type,
         run_after=run_after or timezone.utcnow(),

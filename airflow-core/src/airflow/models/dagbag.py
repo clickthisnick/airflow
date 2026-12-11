@@ -238,12 +238,29 @@ class DBDagBag:
                 yield dag
 
     def get_latest_version_of_dag(self, dag_id: str, *, session: Session) -> SerializedDAG | None:
-        """Get the latest version of a dag by its id."""
+        """
+        Get the latest version of a dag by its id.
+
+        The latest version is resolved with a single narrow query (the ``dag_version_id`` only), then
+        loaded through :meth:`_get_dag`, so an already-cached version is returned without reading or
+        deserializing the ``serialized_dag`` row again. A newly created version has a new id and is
+        therefore never served from a stale entry; a version rewritten in place is revalidated against
+        its ``dag_hash`` as described in :meth:`_get_dag`.
+        """
         from airflow.models.serialized_dag import SerializedDagModel
 
-        if not (serdag := SerializedDagModel.get(dag_id, session=session)):
+        # Same selection as ``SerializedDagModel.get``: the serialized Dag with the highest
+        # ``version_number``. A newer ``DagVersion`` that has no ``serialized_dag`` row yet is skipped.
+        version_id = session.scalar(
+            select(SerializedDagModel.dag_version_id)
+            .join(DagVersion, SerializedDagModel.dag_version_id == DagVersion.id)
+            .where(SerializedDagModel.dag_id == dag_id)
+            .order_by(DagVersion.version_number.desc())
+            .limit(1)
+        )
+        if version_id is None:
             return None
-        return self._read_dag(serdag)
+        return self._get_dag(version_id=version_id, session=session)
 
 
 class CachedDBDagBag(DBDagBag):

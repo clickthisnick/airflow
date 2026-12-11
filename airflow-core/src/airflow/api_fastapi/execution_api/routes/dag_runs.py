@@ -102,6 +102,7 @@ def trigger_dag_run(
     run_id: str,
     payload: TriggerDAGRunPayload,
     session: SessionDep,
+    dag_bag: DagBagDep,
     token: TIToken = CurrentTIToken,
 ) -> None:
     """Trigger a Dag run."""
@@ -148,6 +149,7 @@ def trigger_dag_run(
             replace_microseconds=False,
             partition_key=payload.partition_key,
             note=payload.note,
+            dag_bag=dag_bag,
             session=session,
         )
     except DagRunAlreadyExists:

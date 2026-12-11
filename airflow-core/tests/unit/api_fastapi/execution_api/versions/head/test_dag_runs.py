@@ -29,6 +29,7 @@ from airflow._shared.timezones import timezone
 from airflow.api_fastapi.execution_api.datamodels.token import TIClaims, TIToken
 from airflow.api_fastapi.execution_api.security import require_auth
 from airflow.models import DagModel
+from airflow.models.dagbag import DBDagBag
 from airflow.models.dagrun import DagRun
 from airflow.providers.standard.operators.empty import EmptyOperator
 from airflow.serialization.definitions.dag import SerializedDAG
@@ -69,6 +70,25 @@ class TestDagRunTrigger:
         assert dag_run.conf == {"key1": "value1"}
         assert dag_run.logical_date == logical_date
         assert dag_run.run_type == DagRunType.OPERATOR_TRIGGERED
+
+    def test_trigger_dag_run_reuses_cached_serialized_dag(self, client, exec_app, session, dag_maker):
+        """Operator-triggered runs go through the app's shared DagBag, so the Dag is read only once."""
+        dag_id = "test_trigger_dag_run_cached"
+
+        with dag_maker(dag_id=dag_id, session=session, serialized=True):
+            EmptyOperator(task_id="test_task")
+        session.commit()
+
+        exec_app.state.dag_bag.clear_cache()
+        with mock.patch.object(DBDagBag, "_read_dag", autospec=True, side_effect=DBDagBag._read_dag) as read:
+            for i in range(3):
+                response = client.post(
+                    f"/execution/dag-runs/{dag_id}/cached_{i}",
+                    json={"logical_date": timezone.datetime(2025, 2, 20 + i).isoformat()},
+                )
+                assert response.status_code == 204, response.text
+
+        assert read.call_count == 1
 
     @pytest.mark.parametrize(
         ("key", "conf"),

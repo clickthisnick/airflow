@@ -252,7 +252,7 @@ class TestGetDagVersions(TestDagVersionEndpoint):
                     ],
                     "total_entries": 3,
                 },
-                5,
+                6,
             ],
         ],
     )

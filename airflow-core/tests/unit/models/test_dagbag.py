@@ -297,6 +297,186 @@ class TestDBDagBag:
         db.clear_db_dag_bundles()
 
 
+class TestGetLatestVersionOfDag:
+    """``get_latest_version_of_dag`` resolves the latest version id, then loads it through the cache."""
+
+    DAG_ID = "latest_version_dag"
+    BUNDLE = "testing"
+
+    @pytest.fixture(autouse=True)
+    def _clean_db(self):
+        db.clear_db_dags()
+        db.clear_db_serialized_dags()
+        db.clear_db_dag_bundles()
+        with create_session() as session:
+            session.add(DagBundleModel(name=self.BUNDLE))
+            session.flush()
+            session.add(DagModel(dag_id=self.DAG_ID, bundle_name=self.BUNDLE))
+        yield
+        db.clear_db_dags()
+        db.clear_db_serialized_dags()
+        db.clear_db_dag_bundles()
+
+    def _write(self, task_ids, bundle_version=None):
+        with DAG(self.DAG_ID, schedule=None) as dag:
+            for task_id in task_ids:
+                EmptyOperator(task_id=task_id)
+        with create_session() as session:
+            assert SerializedDagModel.write_dag(
+                LazyDeserializedDAG.from_dag(dag),
+                bundle_name=self.BUNDLE,
+                bundle_version=bundle_version,
+                session=session,
+            )
+            session.commit()
+            return DagVersion.get_latest_version(self.DAG_ID, session=session).id
+
+    def _write_new_version(self, task_ids):
+        """Create a new DagVersion + serialized row, as write_dag does once a version has task instances."""
+        with DAG(self.DAG_ID, schedule=None) as dag:
+            for task_id in task_ids:
+                EmptyOperator(task_id=task_id)
+        with create_session() as session:
+            dagv = DagVersion.write_dag(dag_id=self.DAG_ID, bundle_name=self.BUNDLE, session=session)
+            serdag = SerializedDagModel(LazyDeserializedDAG.from_dag(dag))
+            serdag.dag_version = dagv
+            session.add(serdag)
+            session.commit()
+            return dagv.id
+
+    @pytest.mark.parametrize(
+        "make_bag",
+        [
+            pytest.param(DBDagBag, id="DBDagBag"),
+            pytest.param(lambda: _stub_dag_bag(cache_size=10), id="CachedDBDagBag-lru"),
+            pytest.param(lambda: _stub_dag_bag(cache_size=10, cache_ttl=60), id="CachedDBDagBag-ttl"),
+        ],
+    )
+    def test_repeated_calls_return_cached_dag_without_rereading_row(self, make_bag):
+        self._write(["a"])
+        dag_bag = make_bag()
+
+        with patch.object(DBDagBag, "_read_dag", autospec=True, side_effect=DBDagBag._read_dag) as read_dag:
+            with create_session() as session:
+                first = dag_bag.get_latest_version_of_dag(self.DAG_ID, session=session)
+            with create_session() as session:
+                second = dag_bag.get_latest_version_of_dag(self.DAG_ID, session=session)
+                third = dag_bag.get_latest_version_of_dag(self.DAG_ID, session=session)
+
+        assert first is not None
+        assert second is first
+        assert third is first
+        # Only the first call reads and deserializes the serialized_dag row.
+        assert read_dag.call_count == 1
+
+    def test_cache_hit_selects_only_the_version_id(self):
+        """A hit costs one narrow query: it never selects the (large) serialized_dag.data column."""
+        from sqlalchemy import event
+
+        from airflow.settings import engine
+
+        self._write(["a"])
+        dag_bag = DBDagBag()
+        with create_session() as session:
+            dag_bag.get_latest_version_of_dag(self.DAG_ID, session=session)
+
+        statements = []
+
+        def record(conn, cursor, statement, *args):
+            statements.append(statement)
+
+        event.listen(engine, "before_cursor_execute", record)
+        try:
+            with create_session() as session:
+                assert dag_bag.get_latest_version_of_dag(self.DAG_ID, session=session) is not None
+        finally:
+            event.remove(engine, "before_cursor_execute", record)
+
+        assert len(statements) == 1
+        assert "serialized_dag.data" not in statements[0]
+        assert "serialized_dag.data_compressed" not in statements[0]
+
+    def test_new_version_misses_cache_and_returns_new_dag(self):
+        v1 = self._write(["a"])
+        dag_bag = DBDagBag()
+        with create_session() as session:
+            dag_v1 = dag_bag.get_latest_version_of_dag(self.DAG_ID, session=session)
+        assert set(dag_v1.task_ids) == {"a"}
+
+        v2 = self._write_new_version(["a", "b"])
+        assert v2 != v1
+
+        with create_session() as session:
+            dag_v2 = dag_bag.get_latest_version_of_dag(self.DAG_ID, session=session)
+        assert dag_v2 is not dag_v1
+        assert set(dag_v2.task_ids) == {"a", "b"}
+        # The old version is still addressable by id and is still cached.
+        with create_session() as session:
+            assert dag_bag.get_dag(v1, session=session) is dag_v1
+
+    def test_version_without_serialized_dag_is_skipped(self):
+        """Like ``SerializedDagModel.get``: a newer DagVersion with no serialized row is not the latest."""
+        v1 = self._write(["a"])
+        with create_session() as session:
+            orphan = DagVersion.write_dag(dag_id=self.DAG_ID, bundle_name=self.BUNDLE, session=session)
+            session.commit()
+            assert orphan.id != v1
+            assert DagVersion.get_latest_version(self.DAG_ID, session=session).id == orphan.id
+
+        dag_bag = DBDagBag()
+        with create_session() as session:
+            dag = dag_bag.get_latest_version_of_dag(self.DAG_ID, session=session)
+            assert dag is not None
+            assert dag is dag_bag.get_dag(v1, session=session)
+            assert dag_bag._dags.keys() == {v1}
+
+    def test_in_place_update_is_revalidated_after_interval(self):
+        v1 = self._write(["a"])
+        dag_bag = DBDagBag()
+        dag_bag._revalidation_interval = 60
+
+        with create_session() as session:
+            first = dag_bag.get_latest_version_of_dag(self.DAG_ID, session=session)
+        assert set(first.task_ids) == {"a"}
+
+        # With no task instances the version is rewritten in place: same id, new content and hash.
+        assert self._write(["a", "b"]) == v1
+
+        # Inside the window the cached copy is (deliberately) still served.
+        with create_session() as session:
+            assert dag_bag.get_latest_version_of_dag(self.DAG_ID, session=session) is first
+
+        # Once the window has elapsed it is revalidated against dag_hash and reloaded.
+        dag_bag._dags[v1] = dag_bag._dags[v1]._replace(last_validated=0.0)
+        with create_session() as session:
+            reloaded = dag_bag.get_latest_version_of_dag(self.DAG_ID, session=session)
+        assert reloaded is not first
+        assert set(reloaded.task_ids) == {"a", "b"}
+
+    def test_unknown_dag_id_returns_none(self):
+        dag_bag = DBDagBag()
+        with create_session() as session:
+            assert dag_bag.get_latest_version_of_dag("does_not_exist", session=session) is None
+        assert not dag_bag._dags
+
+    def test_dag_without_any_serialized_dag_returns_none(self):
+        dag_bag = CachedDBDagBag(cache_size=10, cache_ttl=0, stats_prefix=STUB_PREFIX)
+        with create_session() as session:
+            assert dag_bag.get_latest_version_of_dag(self.DAG_ID, session=session) is None
+
+    @patch(STATS_PATH)
+    def test_cache_metrics_emitted(self, mock_stats):
+        self._write(["a"])
+        dag_bag = _stub_dag_bag(cache_size=10)
+        for _ in range(3):
+            with create_session() as session:
+                dag_bag.get_latest_version_of_dag(self.DAG_ID, session=session)
+
+        incr_names = [c.args[0] for c in mock_stats.incr.call_args_list]
+        assert incr_names.count(f"{STUB_PREFIX}.cache_miss") == 1
+        assert incr_names.count(f"{STUB_PREFIX}.cache_hit") == 2
+
+
 class TestDBDagBagCache:
     """Tests for plain and configured DBDagBag caching behavior."""
 
