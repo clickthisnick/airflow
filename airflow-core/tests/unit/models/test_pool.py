@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING
 
 import pendulum
 import pytest
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 
 from airflow import settings
 from airflow.exceptions import AirflowException, PoolNotFound
@@ -300,6 +300,156 @@ class TestPool:
                 "deferred": 0,
             }
         }
+
+    def _make_deferred_pool_fixture(self, dag_maker, session):
+        """Two user pools with deferred task instances: ``counts_deferred`` includes them, ``ignores_deferred`` not."""
+        session.add_all(
+            [
+                Pool(pool="counts_deferred", slots=10, include_deferred=True),
+                Pool(pool="ignores_deferred", slots=10, include_deferred=False),
+            ]
+        )
+        with dag_maker(dag_id="test_slots_stats_include_all_deferred", session=session):
+            EmptyOperator(task_id="counts_running", pool="counts_deferred")
+            EmptyOperator(task_id="counts_deferred_1", pool="counts_deferred", pool_slots=2)
+            EmptyOperator(task_id="counts_deferred_2", pool="counts_deferred")
+            EmptyOperator(task_id="ignores_running", pool="ignores_deferred")
+            EmptyOperator(task_id="ignores_queued", pool="ignores_deferred")
+            EmptyOperator(task_id="ignores_deferred_1", pool="ignores_deferred", pool_slots=3)
+            EmptyOperator(task_id="ignores_deferred_2", pool="ignores_deferred")
+        dr = dag_maker.create_dagrun(session=session)
+        for ti in dr.get_task_instances(session=session):
+            if ti.task_id.endswith("_running"):
+                ti.state = State.RUNNING
+            elif ti.task_id.endswith("_queued"):
+                ti.state = State.QUEUED
+            else:
+                ti.state = State.DEFERRED
+        session.flush()
+
+    @pytest.mark.parametrize("lock_rows", [False, True])
+    def test_slots_stats_counts_deferred_for_every_pool_by_default(self, lock_rows, dag_maker, session):
+        self._make_deferred_pool_fixture(dag_maker, session)
+
+        stats = Pool.slots_stats(lock_rows=lock_rows, session=session)
+
+        assert stats["counts_deferred"] == {
+            "open": 6,
+            "queued": 0,
+            "total": 10,
+            "running": 1,
+            "scheduled": 0,
+            "deferred": 3,
+        }
+        assert stats["ignores_deferred"] == {
+            "open": 8,
+            "queued": 1,
+            "total": 10,
+            "running": 1,
+            "scheduled": 0,
+            "deferred": 4,
+        }
+
+    @pytest.mark.parametrize("pool_names", [None, ["counts_deferred", "ignores_deferred"]])
+    def test_slots_stats_without_all_deferred_counts_only_pools_including_deferred(
+        self, pool_names, dag_maker, session
+    ):
+        self._make_deferred_pool_fixture(dag_maker, session)
+
+        with capture_orm_selects("task_instance") as statements:
+            stats = Pool.slots_stats(
+                include_all_deferred=False, pool_names=pool_names, lock_rows=True, session=session
+            )
+
+        assert len(statements) == 1
+        # Deferred task instances are only read for the pool that includes them.
+        assert (
+            "task_instance.state = 'deferred' AND task_instance.pool IN ('counts_deferred')" in statements[0]
+        )
+        assert "'deferred'" not in statements[0].split(" OR ", 1)[0]
+        assert stats["counts_deferred"] == {
+            "open": 6,
+            "queued": 0,
+            "total": 10,
+            "running": 1,
+            "scheduled": 0,
+            "deferred": 3,
+        }
+        assert stats["ignores_deferred"] == {
+            "open": 8,
+            "queued": 1,
+            "total": 10,
+            "running": 1,
+            "scheduled": 0,
+            "deferred": 0,
+        }
+
+    @pytest.mark.parametrize("include_all_deferred", [True, False])
+    def test_slots_stats_without_all_deferred_skips_deferred_when_no_pool_includes_it(
+        self, include_all_deferred, dag_maker, session
+    ):
+        set_default_pool_slots(5)
+        with dag_maker(dag_id="test_slots_stats_no_pool_includes_deferred", session=session):
+            EmptyOperator(task_id="running")
+            EmptyOperator(task_id="queued", pool_slots=2)
+            EmptyOperator(task_id="deferred")
+        dr = dag_maker.create_dagrun(session=session)
+        states = {"running": State.RUNNING, "queued": State.QUEUED, "deferred": State.DEFERRED}
+        for ti in dr.get_task_instances(session=session):
+            ti.state = states[ti.task_id]
+        session.flush()
+
+        with capture_orm_selects("task_instance") as statements:
+            stats = Pool.slots_stats(include_all_deferred=include_all_deferred, session=session)
+
+        assert len(statements) == 1
+        if include_all_deferred:
+            assert "'deferred'" in statements[0]
+        else:
+            assert "'deferred'" not in statements[0]
+        assert stats == {
+            "default_pool": {
+                "open": 2,
+                "queued": 2,
+                "total": 5,
+                "running": 1,
+                "scheduled": 0,
+                "deferred": 1 if include_all_deferred else 0,
+            }
+        }
+
+    def test_slots_stats_without_all_deferred_when_every_pool_includes_deferred(self, dag_maker, session):
+        session.execute(update(Pool).values(include_deferred=True))
+        set_default_pool_slots(5)
+        with dag_maker(dag_id="test_slots_stats_every_pool_includes_deferred", session=session):
+            EmptyOperator(task_id="running")
+            EmptyOperator(task_id="deferred", pool_slots=2)
+        dr = dag_maker.create_dagrun(session=session)
+        states = {"running": State.RUNNING, "deferred": State.DEFERRED}
+        for ti in dr.get_task_instances(session=session):
+            ti.state = states[ti.task_id]
+        session.flush()
+
+        stats = Pool.slots_stats(include_all_deferred=False, session=session)
+
+        assert stats["default_pool"]["deferred"] == 2
+        assert stats["default_pool"]["open"] == 2
+
+    def test_slots_stats_without_all_deferred_pool_including_deferred_with_none_deferred(
+        self, dag_maker, session
+    ):
+        session.add(Pool(pool="counts_deferred", slots=4, include_deferred=True))
+        with dag_maker(dag_id="test_slots_stats_deferred_pool_without_deferred_tis", session=session):
+            EmptyOperator(task_id="running", pool="counts_deferred")
+        dr = dag_maker.create_dagrun(session=session)
+        for ti in dr.get_task_instances(session=session):
+            ti.state = State.RUNNING
+        session.flush()
+
+        stats = Pool.slots_stats(include_all_deferred=False, session=session)
+
+        assert stats["counts_deferred"]["deferred"] == 0
+        assert stats["counts_deferred"]["open"] == 3
 
     def test_get_pool(self):
         self.add_pools()

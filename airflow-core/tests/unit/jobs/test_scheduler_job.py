@@ -2680,6 +2680,42 @@ class TestSchedulerJob:
         assert pools["a"]["open"] == 3
         assert pools["a"]["running"] == 1
 
+    def test_acquire_pool_capacity_does_not_count_deferred_task_instances_of_pools_excluding_them(
+        self, dag_maker, session
+    ):
+        with dag_maker(dag_id="pool_capacity_without_deferred", session=session):
+            EmptyOperator(task_id="a_running", pool="a")
+            EmptyOperator(task_id="a_deferred", pool="a", pool_slots=2)
+            EmptyOperator(task_id="b_running", pool="b")
+            EmptyOperator(task_id="b_deferred", pool="b")
+        dr = dag_maker.create_dagrun(run_type=DagRunType.SCHEDULED, session=session)
+        for ti in dr.get_task_instances(session=session):
+            ti.state = State.RUNNING if ti.task_id.endswith("_running") else State.DEFERRED
+        session.add(Pool(pool="a", slots=4, description="a", include_deferred=False))
+        session.add(Pool(pool="b", slots=4, description="b", include_deferred=True))
+        session.flush()
+        self.job_runner = SchedulerJobRunner(job=Job())
+
+        pools, _, starved_pools = self.job_runner._acquire_pool_capacity(32, session=session)
+
+        assert pools["a"]["deferred"] == 0
+        assert pools["a"]["open"] == 3
+        assert pools["a"]["running"] == 1
+        assert pools["b"]["deferred"] == 1
+        assert pools["b"]["open"] == 2
+        assert pools["b"]["running"] == 1
+        assert starved_pools == set()
+
+    def test_acquire_pool_capacity_requests_deferred_only_for_pools_including_them(self, session):
+        self.job_runner = SchedulerJobRunner(job=Job())
+
+        with mock.patch.object(Pool, "slots_stats", autospec=True, wraps=Pool.slots_stats) as slots_stats:
+            self.job_runner._acquire_pool_capacity(32, session=session)
+
+        slots_stats.assert_called_once_with(
+            lock_rows=True, include_scheduled=False, include_all_deferred=False, session=session
+        )
+
     def test_find_executable_task_instances_pool(self, dag_maker):
         dag_id = "SchedulerJobTest.test_find_executable_task_instances_pool"
         task_id_1 = "dummy"
